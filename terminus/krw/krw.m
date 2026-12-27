@@ -418,6 +418,19 @@ static NSString *RunningBuild(void) {
     return build;
 }
 
+// A14 (iPhone13,x on 27.0/27.0.1) runs the 39-bit arm64 kernel, whose
+// struct proc keeps p_pid at +0x28. The arm64e kernels use +0x60, and the
+// patchfinder's allproc heuristic cannot tell the two layouts apart.
+// Keep this override scoped to the exact H13 targets.
+static BOOL UsesA14ProcLayout(NSString *machine, NSString *build) {
+    return ([machine isEqualToString:@"iPhone13,1"] &&
+            ([build isEqualToString:@"24A437"] ||
+             [build isEqualToString:@"24A446"])) ||
+        (([machine isEqualToString:@"iPhone13,2"] ||
+          [machine isEqualToString:@"iPhone13,3"]) &&
+         [build isEqualToString:@"24A446"]);
+}
+
 static NSData *HostVMInfo64Copy(NSUInteger calls,
                                 kern_return_t *lastReturn,
                                 mach_msg_type_number_t *lastCount) {
@@ -1187,6 +1200,14 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     layout->procROCredOffset = _patchfinder.procROCredOffset;
     layout->credLabelOffset = _patchfinder.credLabelOffset;
     layout->labelSandboxOffset = _patchfinder.labelSandboxOffset;
+    if (UsesA14ProcLayout(SysctlString("hw.machine"), RunningBuild())) {
+        // Verified against the 24A446 A14 kernelcache: p_pid is at +0x28
+        // (the arm64e kernels use +0x60) and p_proc_ro at +0x18. Without
+        // this the allproc walk never matches getpid() and the sandbox-token
+        // path fails with "pid N is not on allproc".
+        layout->procPidOffset = 0x28;
+        layout->procROOffset = 0x18;
+    }
     return YES;
 }
 
