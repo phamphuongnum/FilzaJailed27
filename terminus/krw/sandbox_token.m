@@ -243,11 +243,20 @@ NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
     }
     Log(walk, @"own extension consumed for %s (handle %lld)", ownPath, handle);
 
-    // 2. Fast kernel I/O for the walk.
+    // 2. Fast kernel I/O for the walk. Hold loaded models for the burst so
+    //    the ANE driver never races a load against the previous model's
+    //    delayed unload; release them before closing the session.
     BOOL openedSession = NO;
-    if (info.bulkReadWindowSize != 0 &&
-        krw_kread_bulk_session_begin() == KRWStatusOK) {
-        openedSession = YES;
+    BOOL holdUnloads = NO;
+    if (info.bulkReadWindowSize != 0) {
+        krw_set_hold_unloads(1);
+        holdUnloads = YES;
+        if (krw_kread_bulk_session_begin() == KRWStatusOK) {
+            openedSession = YES;
+        } else {
+            krw_set_hold_unloads(0);
+            holdUnloads = NO;
+        }
     }
 
     uint64_t proc = 0, ro = 0, backref = 0, cred = 0, label = 0, sandbox = 0;
@@ -310,7 +319,13 @@ NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
 
     // 4. Releasing the handle frees the (now wide-open) record, so nothing
     //    of the patch outlives this call.
-    if (openedSession) krw_kread_bulk_session_end();
+    if (openedSession) {
+        if (holdUnloads) {
+            krw_set_hold_unloads(0);
+            holdUnloads = NO;
+        }
+        krw_kread_bulk_session_end();
+    }
     int released = sandbox_extension_release(handle);
     Log(walk, @"own extension released=%d patched=%d", released == 0, patched);
 
@@ -501,8 +516,18 @@ NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
         if (failure) *failure = walk->failure;
         return changed;
     }
-    BOOL openedSession = info.bulkReadWindowSize != 0 &&
-        krw_kread_bulk_session_begin() == KRWStatusOK;
+    BOOL openedSession = NO;
+    BOOL holdUnloads = NO;
+    if (info.bulkReadWindowSize != 0) {
+        krw_set_hold_unloads(1);
+        holdUnloads = YES;
+        if (krw_kread_bulk_session_begin() == KRWStatusOK) {
+            openedSession = YES;
+        } else {
+            krw_set_hold_unloads(0);
+            holdUnloads = NO;
+        }
+    }
     uint64_t proc = 0;
     if (FindSelfProc(walk, &layout, info.kernelSlide, &proc)) {
         for (NSString *path in paths) {
@@ -513,7 +538,13 @@ NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
             }
         }
     }
-    if (openedSession) krw_kread_bulk_session_end();
+    if (openedSession) {
+        if (holdUnloads) {
+            krw_set_hold_unloads(0);
+            holdUnloads = NO;
+        }
+        krw_kread_bulk_session_end();
+    }
     Log(walk, @"own: %lu of %lu path(s), %u kernel reads, %llu ms",
         (unsigned long)changed.count, (unsigned long)paths.count, walk->reads,
         ElapsedMilliseconds(start));

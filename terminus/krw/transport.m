@@ -13,6 +13,10 @@
 static NSString *const KRWTransportErrorDomain = @"com.0xjohnny.krw.transport";
 static const NSUInteger KRWLoadRetryLimit = 5;
 static const NSUInteger KRWPendingUnloadHighWater = 4;
+// Held-model flush watermark: when holdUnloads is on (bulk read session),
+// park up to this many models, then unload the parked batch so ANE program
+// slots stay bounded (24A446 slot exhaustion when every model stayed held).
+static const NSUInteger KRWHeldUnloadFlushWatermark = 32;
 static const useconds_t KRWLoadRetryDelayUS = 400 * 1000;
 static const int64_t KRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
 static _Atomic int64_t gKRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
@@ -26,10 +30,11 @@ static NSMutableData *gKRWLoadJournalBatch;
 /*
  * This is the tiny compiler-service envelope used by the proven H14 clone
  * transport.  The only architecture-bearing payload is the single "h14g"
- * token; KRWH12CloneMLIR retargets it to "h12g" before giving the package to
- * ANECompilerService.  The compiler output is not used.  Compilation exists
- * only to make the service copy the sibling carrier into aned's trusted clone
- * directory, from which the carrier is loaded without a client sandbox token.
+ * token; KRWH12CloneMLIR retargets it to the active device's "h12g" or "h13g"
+ * token before giving the package to ANECompilerService.  The compiler output
+ * is not used.  Compilation exists only to make the service copy the sibling
+ * carrier into aned's trusted clone directory, from which the carrier is
+ * loaded without a client sandbox token.
  */
 static NSString *const KRWCloneMLIRBase64 =
     @"TUzvUg1NTElSMjIuMC4wZ2l0AAEfBQMHBwMHHQUJAQkLDxMXA7OVEwOVDw8PDwsLCwsLjwuPCw/zCwsPCwsPCw8LCwsLCwsL"
@@ -61,6 +66,8 @@ static NSString *const KRWCloneMLIRBase64 =
     @"L0NvcmUvRmlsZXMvTVBTR3JhcGhVdGlsaXRpZXMubW0ACBUFBQEBCwGLAY0B";
 
 static BOOL KRWNeedsLegacyMPSDialectVersion(void);
+static BOOL KRWIsH13Target(NSString *machine, NSString *build);
+static NSString *KRWSysctlString(const char *name);
 
 // The ANE architecture of this device as aned names it: "h12" on A13, "h13"
 // on A14, and so on. The clone package must name the device's own
@@ -69,16 +76,29 @@ static NSString *KRWCloneArchitecture(void) {
     static NSString *architecture;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        architecture = @"h12";
         Class info = NSClassFromString(@"_ANEDeviceInfo");
         SEL subType = NSSelectorFromString(@"aneSubType");
         if ([(id)info respondsToSelector:subType]) {
             NSString *value = ((id (*)(id, SEL))objc_msgSend)(
                 (id)info, subType);
-            if ([value isKindOfClass:NSString.class] && value.length == 3 &&
-                [value.lowercaseString hasPrefix:@"h"]) {
-                architecture = value.lowercaseString;
+            if ([value isKindOfClass:NSString.class]) {
+                NSString *normalized = value.lowercaseString;
+                // M-series reports a "g" suffix ("h14g"); the compiler clone
+                // package is named by generation ("h14").
+                if (normalized.length == 4 && [normalized hasSuffix:@"g"]) {
+                    normalized = [normalized substringToIndex:3];
+                }
+                if (normalized.length == 3 && [normalized hasPrefix:@"h"]) {
+                    architecture = normalized;
+                }
             }
+        }
+        if (!architecture) {
+            // If the private query is missing or unexpected, fall back to the
+            // machine/build pair rather than always assuming A13.
+            architecture = KRWIsH13Target(KRWSysctlString("hw.machine"),
+                                          KRWSysctlString("kern.osversion"))
+                ? @"h13" : @"h12";
         }
     });
     return architecture;
@@ -138,6 +158,15 @@ static NSString *KRWSysctlString(const char *name) {
     return [NSString stringWithUTF8String:bytes];
 }
 
+static BOOL KRWIsH13Target(NSString *machine, NSString *build) {
+    return ([machine isEqualToString:@"iPhone13,1"] &&
+            ([build isEqualToString:@"24A437"] ||
+             [build isEqualToString:@"24A446"])) ||
+        (([machine isEqualToString:@"iPhone13,2"] ||
+          [machine isEqualToString:@"iPhone13,3"]) &&
+         [build isEqualToString:@"24A446"]);
+}
+
 static BOOL KRWNeedsH12CloneTransport(void) {
     NSString *machine = KRWSysctlString("hw.machine");
     NSString *build = KRWSysctlString("kern.osversion");
@@ -151,15 +180,24 @@ static BOOL KRWNeedsH12CloneTransport(void) {
     // the kernelcache's own table), and iPhone12,1 on the same build, with
     // the same chip and byte-identical driver code, gets through krw_init on
     // the direct route, while the SE kept panicking on this one.
-    return ([machine hasPrefix:@"iPhone12,"] &&
-            [build isEqualToString:@"24B156"]);
+    //
+    // A14 (H13) targets on 27.0/27.0.1 also need the compiler-clone route:
+    // their AppleH11ANEInterface driver rejects precompiled carriers at
+    // program create, and the H13 carriers are retargeted through the
+    // compiler's clone directory.
+    return (([machine hasPrefix:@"iPhone12,"] &&
+             [build isEqualToString:@"24B156"]) ||
+            KRWIsH13Target(machine, build));
 }
 
 static BOOL KRWNeedsLegacyMPSDialectVersion(void) {
-    // 24A446's ANE compiler ships the MPS dialect at 1.3.13; the pinned
+    // 24A446/24A437 ANE compilers ship the MPS dialect at 1.3.13; the pinned
     // envelope was emitted against 1.3.14 and is rejected as too new.
-    return [KRWSysctlString("hw.machine") isEqualToString:@"iPhone12,8"] &&
-        [KRWSysctlString("kern.osversion") isEqualToString:@"24A446"];
+    NSString *machine = KRWSysctlString("hw.machine");
+    NSString *build = KRWSysctlString("kern.osversion");
+    return ([machine isEqualToString:@"iPhone12,8"] &&
+            [build isEqualToString:@"24A446"]) ||
+        KRWIsH13Target(machine, build);
 }
 
 static NSLock *KRWLoadJournalLock(void) {
@@ -256,6 +294,11 @@ static void KRWAppendLoadJournal(NSString *line) {
 @property(nonatomic) NSUInteger sequence;
 @property(nonatomic, copy) NSString *tag;
 @property(nonatomic) BOOL claimed;
+// YES while this ticket contributes one to _pendingUnloads. Held tickets are
+// parked uncounted; when they are flushed or released the count is added at
+// most once, and performUnloadTicket removes it only for the ticket that owns
+// it. This keeps an acknowledged duplicate from corrupting the pending count.
+@property(nonatomic) BOOL counted;
 @end
 
 @implementation KRWModelUnloadTicket
@@ -320,6 +363,17 @@ static BOOL KRWIsReadPostStoreReject(NSError *error) {
 static void KRWRemoveHeldObject(NSMutableArray *objects, id object) {
     NSUInteger index = [objects indexOfObjectIdenticalTo:object];
     if (index != NSNotFound) [objects removeObjectAtIndex:index];
+}
+
+// File deletion can block in the filesystem. Never do it while holding the
+// transport's @synchronized(self): a load waiting at objc_sync_enter(self)
+// deadlocks against a cleanup thread stuck in removeItemAtURL:. The package
+// paths are unique per load, so deferring the removal is safe.
+static void KRWDeferRemoveURL(NSURL *url) {
+    if (!url) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    });
 }
 
 static NSError *KRWTransportError(NSInteger code, NSString *description) {
@@ -474,10 +528,12 @@ static BOOL KRWDirectLoadClonedModel(
     SEL _inputsSelector;
     SEL _outputsSelector;
     NSMutableArray *_heldObjects;
+    NSMutableArray<KRWModelUnloadTicket *> *_heldUnloadTickets;
     dispatch_queue_t _cleanupQueue;
     NSLock *_loadAdmissionLock;
     NSCondition *_unloadCondition;
     NSUInteger _pendingUnloads;
+    BOOL _holdUnloads;
     NSUInteger _unloadFailureCount;
     NSString *_lastUnloadFailure;
     NSURL *_modelDirectory;
@@ -651,6 +707,8 @@ static BOOL KRWDirectLoadClonedModel(
             "com.0xjohnny.krw.ane-cleanup", DISPATCH_QUEUE_SERIAL);
         _loadAdmissionLock = [NSLock new];
         _loadAdmissionLock.name = @"com.0xjohnny.krw.ane-load-admission";
+        _heldUnloadTickets = [NSMutableArray array];
+        _holdUnloads = NO;
         _unloadCondition = [NSCondition new];
         _unloadCondition.name = @"com.0xjohnny.krw.ane-unloads";
         _pendingUnloads = 0;
@@ -659,7 +717,7 @@ static BOOL KRWDirectLoadClonedModel(
         KRWResetLoadJournal();
         KRWAppendLoadJournal([NSString stringWithFormat:
             @"TRANSPORT_START qos=%u mode=%@", _qos,
-            _useH12CloneTransport ? @"h12-compiler-clone" : @"direct"]);
+            _useH12CloneTransport ? @"compiler-clone" : @"direct"]);
         _started = YES;
         return YES;
     }
@@ -676,17 +734,24 @@ static BOOL KRWDirectLoadClonedModel(
     @autoreleasepool {
         NSError *unloadError = nil;
         BOOL unloaded = NO;
+        BOOL removeURL = NO;
         uint64_t handleAfter = UINT64_MAX;
         NSString *failure = nil;
         NSString *journalLine = nil;
         @try {
+            // Do NOT hold @synchronized(self) across the ANE unload call.
+            // Loading a model through a model with the same driver lock can
+            // make the driver's unload path wait on a kernel lock while the
+            // loader waits at objc_sync_enter(self) (24A446 deadlock:
+            // loadModelData -> objc_sync_enter(self) against
+            // performUnloadTicket holding self across unloadModel).
+            unloaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
+                                  NSError **))objc_msgSend)(
+                _client, _unloadSelector, ticket.model, ticket.options,
+                _qos, &unloadError);
+            handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
+                ticket.model, _handleSelector);
             @synchronized (self) {
-                unloaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
-                                      NSError **))objc_msgSend)(
-                    _client, _unloadSelector, ticket.model, ticket.options,
-                    _qos, &unloadError);
-                handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
-                    ticket.model, _handleSelector);
                 journalLine = [NSString stringWithFormat:
                     @"UNLOAD seq=%lu tag=%@ reason=%@ success=%d handle_after=%llu error=%@",
                     (unsigned long)ticket.sequence, ticket.tag, reason,
@@ -696,14 +761,17 @@ static BOOL KRWDirectLoadClonedModel(
                     KRWRemoveHeldObject(_heldObjects, ticket.model);
                     KRWRemoveHeldObject(_heldObjects, ticket.options);
                     KRWRemoveHeldObject(_heldObjects, ticket.data);
-                    [[NSFileManager defaultManager] removeItemAtURL:ticket.url
-                                                              error:nil];
+                    removeURL = YES;
                 } else {
                     failure = [NSString stringWithFormat:
                         @"unload seq=%lu tag=%@ left handle %llu (%@)",
                         (unsigned long)ticket.sequence, ticket.tag, handleAfter,
                         KRWErrorChain(unloadError)];
                 }
+            }
+            if (removeURL) {
+                [[NSFileManager defaultManager] removeItemAtURL:ticket.url
+                                                          error:nil];
             }
         } @catch (NSException *exception) {
             failure = [NSString stringWithFormat:
@@ -717,12 +785,36 @@ static BOOL KRWDirectLoadClonedModel(
                 ++_unloadFailureCount;
                 _lastUnloadFailure = [failure copy];
             }
-            if (_pendingUnloads != 0) --_pendingUnloads;
+            if (ticket.counted) {
+                ticket.counted = NO;
+                if (_pendingUnloads != 0) --_pendingUnloads;
+            }
             [condition broadcast];
             [condition unlock];
         }
         if (journalLine) KRWAppendLoadJournal(journalLine);
     }
+}
+
+// Counts a ticket as pending at most once. A ticket that is already claimed
+// has been (or is being) unloaded by another caller, so it must not be counted
+// again. Lock order is ticket -> condition, matching performUnloadTicket's
+// claim-before-finally sequence.
+- (void)countPendingUnloadTicket:(KRWModelUnloadTicket *)ticket {
+    NSCondition *condition = _unloadCondition;
+    @synchronized (ticket) {
+        if (ticket.claimed || ticket.counted) return;
+        ticket.counted = YES;
+        [condition lock];
+        ++_pendingUnloads;
+        [condition unlock];
+    }
+}
+
+- (void)performCountedUnloadTicket:(KRWModelUnloadTicket *)ticket
+                            reason:(NSString *)reason {
+    [self countPendingUnloadTicket:ticket];
+    [self performUnloadTicket:ticket reason:reason];
 }
 
 - (KRWModelUnloadTicket *)scheduleUnloadModel:(id)model
@@ -739,10 +831,35 @@ static BOOL KRWDirectLoadClonedModel(
     ticket.sequence = sequence;
     ticket.tag = tag;
 
-    NSCondition *condition = _unloadCondition;
-    [condition lock];
-    ++_pendingUnloads;
-    [condition unlock];
+    // Held-model mode (bulk read session): keep loaded programs alive so the
+    // session does not pay a fresh load/unload round trip per window. Park
+    // the ticket without counting it as pending; setHoldUnloads:NO dispatches
+    // them with reason "hold-release". At the watermark the oldest batch is
+    // flushed synchronously outside @synchronized(self) so ANE program slots
+    // stay bounded.
+    NSArray<KRWModelUnloadTicket *> *flushTickets = nil;
+    BOOL held = NO;
+    @synchronized (self) {
+        if (_holdUnloads) {
+            held = YES;
+            if (_heldUnloadTickets.count >= KRWHeldUnloadFlushWatermark - 1) {
+                flushTickets = [_heldUnloadTickets copy];
+                [_heldUnloadTickets removeAllObjects];
+                for (KRWModelUnloadTicket *t in flushTickets) {
+                    [self countPendingUnloadTicket:t];
+                }
+            }
+            [_heldUnloadTickets addObject:ticket];
+        }
+    }
+    if (held) {
+        for (KRWModelUnloadTicket *t in flushTickets) {
+            [self performCountedUnloadTicket:t reason:@"hold-flush"];
+        }
+        return ticket;
+    }
+
+    [self countPendingUnloadTicket:ticket];
 
     // Unobserved callers keep the conservative, device-bounded fallback.
     // A caller that has synchronously observed its exact mapped store may ask
@@ -778,8 +895,17 @@ static BOOL KRWDirectLoadClonedModel(
     KRWAppendLoadJournal([NSString stringWithFormat:
         @"UNLOAD_REQUEST seq=%lu tag=%@ reason=observed-store",
         (unsigned long)ticket.sequence, ticket.tag]);
+    BOOL holdUnloads = NO;
+    @synchronized (self) {
+        holdUnloads = _holdUnloads;
+    }
+    if (holdUnloads) {
+        // The ticket is already parked in the held list by scheduleUnloadModel;
+        // it is unloaded with reason "hold-release" when the hold ends.
+        return YES;
+    }
     dispatch_async(_cleanupQueue, ^{
-        [self performUnloadTicket:ticket reason:@"observed-store"];
+        [self performCountedUnloadTicket:ticket reason:@"observed-store"];
     });
     return YES;
 }
@@ -864,6 +990,11 @@ static BOOL KRWDirectLoadClonedModel(
             @"ANE load admission is unavailable");
         return NO;
     }
+    BOOL holdUnloads = NO;
+    @synchronized (self) {
+        holdUnloads = _holdUnloads;
+    }
+    if (holdUnloads) return YES;
 
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     [condition lock];
@@ -914,6 +1045,28 @@ static BOOL KRWDirectLoadClonedModel(
     return YES;
 }
 
+- (void)setHoldUnloads:(BOOL)enabled {
+    NSArray<KRWModelUnloadTicket *> *tickets = nil;
+    @synchronized (self) {
+        if (enabled == _holdUnloads) return;
+        _holdUnloads = enabled;
+        if (enabled) return;
+        tickets = [_heldUnloadTickets copy];
+        [_heldUnloadTickets removeAllObjects];
+        // Count before releasing @synchronized(self) so a concurrent
+        // drain/quiesce sees the released models as pending work.
+        for (KRWModelUnloadTicket *ticket in tickets) {
+            [self countPendingUnloadTicket:ticket];
+        }
+    }
+    if (!tickets.count) return;
+    for (KRWModelUnloadTicket *ticket in tickets) {
+        dispatch_async(_cleanupQueue, ^{
+            [self performCountedUnloadTicket:ticket reason:@"hold-release"];
+        });
+    }
+}
+
 - (KRWModelLoadResult *)loadH12ClonedModelData:(NSData *)data
                                             tag:(NSString *)tag
                                           error:(NSError **)error {
@@ -935,13 +1088,15 @@ static BOOL KRWDirectLoadClonedModel(
         return nil;
     }
 
+    NSString *architecture = KRWCloneArchitecture();
+    NSString *carrierName = KRWCloneCarrierName();
     NSDictionary *architectureOptions = @{
-        @"TargetArchitecture": KRWCloneArchitecture(),
+        @"TargetArchitecture": architecture,
         @"UseExtendedMachoFormat": @YES,
     };
     NSDictionary *compilerPlist = @{
         @"all": architectureOptions,
-        KRWCloneArchitecture(): architectureOptions,
+        architecture: architectureOptions,
     };
     NSData *compilerData = [NSPropertyListSerialization
         dataWithPropertyList:compilerPlist
@@ -953,7 +1108,7 @@ static BOOL KRWDirectLoadClonedModel(
     NSURL *mlirURL = [packageURL
         URLByAppendingPathComponent:@"main_ANE_region_0_0.bc.mlir"];
     NSURL *carrierURL = [packageURL
-        URLByAppendingPathComponent:KRWCloneCarrierName()];
+        URLByAppendingPathComponent:carrierName];
     BOOL packageReady = compilerData && mlirData &&
         [compilerData writeToURL:compilerURL
                          options:NSDataWritingAtomic error:&setupError] &&
@@ -962,7 +1117,7 @@ static BOOL KRWDirectLoadClonedModel(
         [data writeToURL:carrierURL options:NSDataWritingAtomic
                    error:&setupError];
     if (!packageReady) {
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
         if (error) *error = setupError ?: KRWTransportError(
             24, @"failed to construct H12 compiler-clone package");
         return nil;
@@ -970,13 +1125,15 @@ static BOOL KRWDirectLoadClonedModel(
 
     SEL modelSelector =
         NSSelectorFromString(@"modelAtURL:key:mpsConstants:");
+    NSString *constantsKey = [NSString stringWithFormat:
+        @"krw-%@-clone-constants", architecture];
     NSString *compileKey = [NSString stringWithFormat:
-        @"krw-h12-clone-compile-%@", uuid];
+        @"krw-%@-clone-compile-%@", architecture, uuid];
     id compileModel = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
         (id)_modelClass, modelSelector, packageURL, compileKey,
-        @"krw-h12-clone-constants");
+        constantsKey);
     if (!compileModel) {
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
         if (error) *error = KRWTransportError(
             25, @"failed to create H12 compiler-clone model");
         return nil;
@@ -986,7 +1143,7 @@ static BOOL KRWDirectLoadClonedModel(
         @"kANEFModelType": @"kANEFModelANECIR",
         @"kANEFCompilerOptionsFilenameKey": @"compiler_options.plist",
         @"kANEFNetPlistFilenameKey": @"main_ANE_region_0_0.bc.mlir",
-        @"kANEFTargetArchitectureKey": KRWCloneArchitecture(),
+        @"kANEFTargetArchitectureKey": architecture,
         @"kANEFRetainModelsWithoutSourceURLKey": @YES,
     };
     NSError *compileError = nil;
@@ -1008,7 +1165,7 @@ static BOOL KRWDirectLoadClonedModel(
         (unsigned long)sequence, tag, compiled,
         compiledInput ?: @"<nil>", KRWErrorChain(compileError)]);
     if (!compiled || compiledInput.length == 0) {
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
         if (error) *error = compileError ?: KRWTransportError(
             26, @"H12 compiler service did not return a clone path");
         return nil;
@@ -1017,16 +1174,16 @@ static BOOL KRWDirectLoadClonedModel(
     NSString *cloneDirectory =
         [compiledInput stringByDeletingLastPathComponent];
     NSString *clonedCarrierPath = [cloneDirectory
-        stringByAppendingPathComponent:KRWCloneCarrierName()];
+        stringByAppendingPathComponent:carrierName];
     NSURL *clonedCarrierURL =
         [NSURL fileURLWithPath:clonedCarrierPath isDirectory:NO];
     NSString *loadKey = [NSString stringWithFormat:
-        @"krw-h12-clone-load-%@", uuid];
+        @"krw-%@-clone-load-%@", architecture, uuid];
     id model = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
         (id)_modelClass, modelSelector, clonedCarrierURL, loadKey,
-        @"krw-h12-clone-constants");
+        constantsKey);
     if (!model || ![model respondsToSelector:_handleSelector]) {
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
         if (error) *error = KRWTransportError(
             27, @"failed to construct cloned H12 carrier model");
         return nil;
@@ -1041,7 +1198,7 @@ static BOOL KRWDirectLoadClonedModel(
     id loadConnection = ((id (*)(id, SEL, id, id))objc_msgSend)(
         _client, connectionSelector, model, options);
     if (!loadConnection) {
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
         if (error) *error = KRWTransportError(
             28, @"failed to select aned connection for cloned H12 carrier");
         return nil;
@@ -1116,9 +1273,33 @@ static BOOL KRWDirectLoadClonedModel(
         for (id object in loadObjects) {
             KRWRemoveHeldObject(_heldObjects, object);
         }
-        [fileManager removeItemAtURL:packageURL error:nil];
+        KRWDeferRemoveURL(packageURL);
     }
     return result;
+}
+
+// The H13 compiler-clone path talks to ANECompilerService. Run it on the same
+// serial cleanup queue as the unloads so a clone load never overlaps an
+// in-flight unload. On 24A446 the ANE driver deadlocks when a load waits for
+// read on a krwlock that the unload holds while blocked on the compiler
+// service. Keep this outside @synchronized(self): performUnloadTicket briefly
+// takes that lock on the same queue, and a dispatch_sync while holding it
+// would invert the lock order.
+- (KRWModelLoadResult *)loadClonedModelSerializedWithData:(NSData *)data
+                                                      tag:(NSString *)tag
+                                                    error:(NSError **)error {
+    if (!data.length || !tag.length) {
+        if (error) *error = KRWTransportError(4, @"empty model or tag");
+        return nil;
+    }
+    __block KRWModelLoadResult *clonedResult = nil;
+    __block NSError *clonedError = nil;
+    dispatch_sync(_cleanupQueue, ^{
+        clonedResult = [self loadH12ClonedModelData:data tag:tag
+                                              error:&clonedError];
+    });
+    if (error) *error = clonedError;
+    return clonedResult;
 }
 
 - (KRWModelLoadResult *)loadModelData:(NSData *)data
@@ -1154,16 +1335,24 @@ static BOOL KRWDirectLoadClonedModel(
         }
         if (![self waitForLoadCapacityWithTimeout:KRWLoadAdmissionTimeout
                                              error:error]) return nil;
+        BOOL cloneTransport = NO;
         @synchronized (self) {
+            cloneTransport = _useH12CloneTransport;
+        }
+        if (cloneTransport) {
+            return [self loadClonedModelSerializedWithData:data tag:tag
+                                                     error:error];
+        }
+        KRWModelLoadResult *directResult = nil;
+        BOOL switchedToClone = NO;
+        @synchronized (self) {
+            if (_useH12CloneTransport) {
+                cloneTransport = YES;
+            } else {
             if (!data.length || !tag.length) {
                 if (error) *error = KRWTransportError(4,
                     @"empty model or tag");
                 return nil;
-            }
-
-            if (_useH12CloneTransport) {
-                return [self loadH12ClonedModelData:data tag:tag
-                                             error:error];
             }
 
             NSString *safeTag = [[tag componentsSeparatedByCharactersInSet:
@@ -1292,13 +1481,12 @@ static BOOL KRWDirectLoadClonedModel(
                     for (id object in @[url, model, options, data]) {
                         KRWRemoveHeldObject(_heldObjects, object);
                     }
-                    [[NSFileManager defaultManager] removeItemAtURL:url
-                                                               error:nil];
+                    KRWDeferRemoveURL(url);
                     _useH12CloneTransport = YES;
-                    return [self loadH12ClonedModelData:data tag:tag
-                                                 error:error];
+                    switchedToClone = YES;
                 }
             }
+            if (!switchedToClone) {
             uint64_t loadEnded = mach_continuous_time();
             static mach_timebase_info_data_t timebase;
             static dispatch_once_t timebaseOnce;
@@ -1343,11 +1531,17 @@ static BOOL KRWDirectLoadClonedModel(
                 for (id object in loadObjects) {
                     KRWRemoveHeldObject(_heldObjects, object);
                 }
-                [[NSFileManager defaultManager] removeItemAtURL:url
-                                                           error:nil];
+                KRWDeferRemoveURL(url);
             }
-            return result;
+            directResult = result;
+            }
+            }
         }
+        if (cloneTransport || switchedToClone) {
+            return [self loadClonedModelSerializedWithData:data tag:tag
+                                                     error:error];
+        }
+        return directResult;
     } @finally {
         [admissionLock unlock];
     }

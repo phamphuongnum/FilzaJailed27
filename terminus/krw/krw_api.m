@@ -515,6 +515,16 @@ int krw_kwrite64_exact(uint64_t address, uint64_t value) {
     }
 }
 
+void krw_set_hold_unloads(uint32_t enabled) {
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    @try {
+        if (gContext) [gContext setHoldUnloads:enabled != 0];
+    } @finally {
+        [lock unlock];
+    }
+}
+
 int krw_transport_quiesce(uint32_t timeout_ms) {
     NSRecursiveLock *lock = GlobalLock();
     [lock lock];

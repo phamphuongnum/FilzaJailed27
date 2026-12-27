@@ -104,6 +104,10 @@ FOUNDATION_EXPORT int krw_kzero64(uint64_t kaddr);
 FOUNDATION_EXPORT int krw_kwrite64_exact(uint64_t kaddr, uint64_t value);
 /// Drains every delayed ANE unload queued before this serialized call.
 FOUNDATION_EXPORT int krw_transport_quiesce(uint32_t timeout_ms);
+/// Hold newly loaded ANE models instead of scheduling delayed unloads until
+/// this is disabled again (releases every held model).  Wrap a long bulk read
+/// burst (RemoteCall) with it to avoid load/unload races in the ANE driver.
+FOUNDATION_EXPORT void krw_set_hold_unloads(uint32_t enabled);
 FOUNDATION_EXPORT int krw_kwritebuf(uint64_t kaddr,
                                     const void *input,
                                     size_t size);

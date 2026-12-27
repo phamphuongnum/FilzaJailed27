@@ -47,7 +47,7 @@ terminus/kpf/kpf.c_CFLAGS = $(TERMINUS_INCLUDES)
 
 # The HWX carriers travel inside the dylib (segment __HWX), so the injected
 # tweak needs no bundle resources.
-TERMINUS_HWX = read read_h12 write_max write_exact6 zero zero_h12 zero_h18
+TERMINUS_HWX = read read_h12 read_h13 write_max write_exact6 zero zero_h12 zero_h13 zero_h18
 FilzaApplySandboxExt_LDFLAGS += $(foreach t,$(TERMINUS_HWX),-Wl,-sectcreate,__HWX,__$(t),$(PWD)/terminus/resources/$(t)_template.hwx)
 FilzaApplySandboxExt_LDFLAGS += -lcompression
 

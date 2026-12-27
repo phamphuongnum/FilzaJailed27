@@ -31,6 +31,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)checkpointBatchedJournal;
 - (void)endBatchedJournal;
 - (void)setStopReadRetriesAfterObservedStore:(BOOL)enabled;
+/// When enabled, newly loaded models are held instead of being scheduled for
+/// delayed unload; disabling releases them all.  Used around a long bulk
+/// read burst so loads never race the delayed unload of the previous model.
+- (void)setHoldUnloads:(BOOL)enabled;
 // Evidence-based alternative to the flag above. When a `read-` carrier
 // attempt returns a retryable ANE error, the probe is asked whether the
 // carrier's store already reached its sink. A YES ends the retry loop: the

@@ -61,6 +61,10 @@ typedef struct {
     // the exact-write carrier. Zero selects the value implied by
     // zeroMapCount (163 for the two-map carrier, otherwise 165).
     uint32_t callerProcedureLowPlane;
+    // H13 (27.0 A14) exact-write carriers reload the caller's saved
+    // procedure pointer from main-sp+0xd8. Zero falls back to
+    // callerProcedureLowPlane and then the zeroMapCount default.
+    uint32_t exactCallerProcedureLowPlane;
 } KRWTargetProfile;
 
 FOUNDATION_EXPORT const KRWTargetProfile *_Nullable
@@ -77,6 +81,7 @@ FOUNDATION_EXPORT NSString *KRWTargetIdentifier(NSString *machine,
 typedef NS_ENUM(NSInteger, KRWCarrierFamily) {
     KRWCarrierFamilyAutomatic = 0,
     KRWCarrierFamilyH12,  // native H12 read/zero carriers
+    KRWCarrierFamilyH13,  // native H13 read/zero carriers
     KRWCarrierFamilyH16,  // generic read carrier, single-map zero carrier
     KRWCarrierFamilyH18,  // generic read carrier, two-map zero carrier
 };

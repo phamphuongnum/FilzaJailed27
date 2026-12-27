@@ -169,6 +169,34 @@ static NSString *getFirmwareURLFromDirect(NSString *osStr, NSString *build, NSSt
     return firmwareURL;
 }
 
+/* Exact-build pin: appledb's per-build endpoint can lag a firmware release
+ * (iOS 27.0.1 / 24A446 returned 404), while its all-versions fallback is a
+ * ~70 MB download that exceeds the on-device resource timeout. Pin the Apple
+ * CDN URL for the Terminus H13 targets so the small range-based download
+ * works. iPhone13,2 and iPhone13,3 share one restore image; iPhone13,1 has
+ * its own. 24A437 is the 27.0 release for iPhone13,1. */
+static NSString *getFirmwareURLForPinnedBuild(NSString *osStr, NSString *build,
+                                              NSString *modelIdentifier,
+                                              bool *isOTA) {
+    if (![osStr isEqualToString:@"iOS"] || !modelIdentifier.length) {
+        return nil;
+    }
+    NSString *url = nil;
+    if ([build isEqualToString:@"24A446"]) {
+        if ([modelIdentifier isEqualToString:@"iPhone13,1"]) {
+            url = @"https://updates.cdn-apple.com/2026FallFCS/d1cd8e9c-7afc-42aa-99d4-dda92b9fe9db/iPhone13,1_27.0.1_24A446_Restore.ipsw";
+        } else if ([modelIdentifier isEqualToString:@"iPhone13,2"] ||
+                   [modelIdentifier isEqualToString:@"iPhone13,3"]) {
+            url = @"https://updates.cdn-apple.com/2026FallFCS/8cd410bb-bddb-4483-8638-ac75d2c5e944/iPhone13,2,iPhone13,3_27.0.1_24A446_Restore.ipsw";
+        }
+    } else if ([build isEqualToString:@"24A437"] &&
+               [modelIdentifier isEqualToString:@"iPhone13,1"]) {
+        url = @"https://updates.cdn-apple.com/2026FallFCS/fd5697d0-e809-40f4-85b7-31c2efab25c1/iPhone13,1_27.0_24A437_Restore.ipsw";
+    }
+    if (url && isOTA) *isOTA = false;
+    return url;
+}
+
 // Every usable link for the device, restore images before full OTA images.
 static void appendCandidates(NSMutableArray<NSDictionary *> *out, NSArray<NSDictionary<NSString *, id> *> *sources,
                              NSString *modelIdentifier) {
@@ -204,6 +232,12 @@ static void appendIPSWMeCandidate(NSMutableArray<NSDictionary *> *out, NSString 
 
 NSArray<NSDictionary *> *getFirmwareCandidatesFor(NSString *osStr, NSString *build, NSString *modelIdentifier) {
     NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    NSString *pinnedURL = getFirmwareURLForPinnedBuild(osStr, build,
+                                                        modelIdentifier, NULL);
+    if (pinnedURL) {
+        LOG("Using pinned firmware URL: %s\n", pinnedURL.UTF8String);
+        [candidates addObject:@{@"url": pinnedURL, @"ota": @NO}];
+    }
     NSError *error = nil;
     NSData *data = makeSynchronousRequest(apiURLForBuild(osStr, build), &error);
     if (!data) {
@@ -222,7 +256,12 @@ NSArray<NSDictionary *> *getFirmwareCandidatesFor(NSString *osStr, NSString *bui
 }
 
 NSString *getFirmwareURLFor(NSString *osStr, NSString *build, NSString *modelIdentifier, bool *isOTA) {
-    NSString *firmwareURL = getFirmwareURLFromDirect(osStr, build, modelIdentifier, isOTA);
+    NSString *firmwareURL = getFirmwareURLForPinnedBuild(osStr, build,
+                                                          modelIdentifier,
+                                                          isOTA);
+    if (!firmwareURL) {
+        firmwareURL = getFirmwareURLFromDirect(osStr, build, modelIdentifier, isOTA);
+    }
     if (!firmwareURL) {
         DBGLOG("Failed to get firmware URL from direct API, checking all versions...\n");
         firmwareURL = getFirmwareURLFromAll(osStr, build, modelIdentifier, isOTA);

@@ -88,6 +88,7 @@ NS_ASSUME_NONNULL_BEGIN
                       error:(NSError **)error;
 - (BOOL)quiesceTransportWithTimeout:(NSTimeInterval)timeout
                               error:(NSError **)error;
+- (void)setHoldUnloads:(BOOL)enabled;
 - (BOOL)runProofWithError:(NSError **)error;
 
 @end
