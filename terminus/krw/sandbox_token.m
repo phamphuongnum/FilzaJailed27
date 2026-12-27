@@ -99,23 +99,82 @@ static BOOL ReadPointer(SandboxWalk *walk, uint64_t address, uint64_t *out,
 }
 
 // proc of this process, by walking allproc (newest first).
+//
+// A slow chip needs seconds per kernel read, so the walk can take minutes and
+// a process ahead of the cursor may exit meanwhile. Its freed entry reads as
+// zeroes, which looks like the end of the list. The walk therefore keeps the
+// last live entry and reads its link again before believing an end. The
+// address is kept for the life of this process and confirmed with one read.
+static uint64_t gSelfProc;
+static int32_t gSelfProcPid;
+
 static BOOL FindSelfProc(SandboxWalk *walk, const KRWProcessLayout *layout,
                          uint64_t slide, uint64_t *procOut) {
-    uint64_t proc = 0;
-    if (!ReadPointer(walk, layout->allproc + slide, &proc, "allproc")) return NO;
     const int32_t self = getpid();
-    for (unsigned i = 0; proc && i < kMaximumListLength; ++i) {
+    if (gSelfProc && gSelfProcPid == self) {
         int32_t pid = -1;
-        if (!Read(walk, proc + layout->procPidOffset, &pid, sizeof pid,
+        if (!Read(walk, gSelfProc + layout->procPidOffset, &pid, sizeof pid,
                   "p_pid")) return NO;
         if (pid == self) {
-            *procOut = proc;
-            Log(walk, @"proc 0x%llx pid %d (entry %u of allproc)", proc, pid, i);
+            *procOut = gSelfProc;
+            Log(walk, @"proc 0x%llx pid %d (remembered)", gSelfProc, pid);
             return YES;
         }
-        if (!ReadPointer(walk, proc, &proc, "p_list.le_next")) return NO;
+        gSelfProc = 0;
     }
-    return Fail(walk, @"pid %d is not on allproc", self);
+
+    static const unsigned kMaximumRewinds = 24;
+    uint64_t proc = 0;
+    uint64_t previous = 0;
+    unsigned rewinds = 0;
+    if (!ReadPointer(walk, layout->allproc + slide, &proc, "allproc")) return NO;
+    for (unsigned i = 0; i < kMaximumListLength; ++i) {
+        uint64_t next = 0;
+        int32_t pid = -1;
+        const BOOL readable = proc && IsKernelPointer(proc);
+        if (readable) {
+            // Link first, pid second: the second read is at a higher address
+            // and costs one carrier instead of two.
+            if (!ReadPointer(walk, proc, &next, "p_list.le_next")) return NO;
+            if (!Read(walk, proc + layout->procPidOffset, &pid, sizeof pid,
+                      "p_pid")) return NO;
+            if (pid == self) {
+                gSelfProc = proc;
+                gSelfProcPid = self;
+                *procOut = proc;
+                Log(walk, @"proc 0x%llx pid %d (entry %u of allproc, %u rewind(s))",
+                    proc, pid, i, rewinds);
+                return YES;
+            }
+            if (pid > 0 && next && IsKernelPointer(next)) {
+                previous = proc;
+                proc = next;
+                continue;
+            }
+        }
+
+        // End of the list, or an entry that went away under the cursor.
+        if (++rewinds > kMaximumRewinds) break;
+        uint64_t again = 0;
+        const uint64_t link = previous ? previous : layout->allproc + slide;
+        if (!ReadPointer(walk, link, &again, "allproc link")) return NO;
+        if (again == proc) {
+            if (readable && pid == 0 && next == 0) {
+                return Fail(walk, @"pid %d is not on allproc (%u entries)",
+                            self, i + 1);
+            }
+            if (!previous) break;
+            // The last live entry is gone as well: start over.
+            Log(walk, @"allproc entry %u went away, starting over", i);
+            previous = 0;
+            if (!ReadPointer(walk, layout->allproc + slide, &proc,
+                             "allproc")) return NO;
+            continue;
+        }
+        Log(walk, @"allproc entry %u went away (pid %d), relinked", i, pid);
+        proc = again;
+    }
+    return Fail(walk, @"allproc kept changing, pid %d not reached", self);
 }
 
 // The consumed extension for `path`: a file extension whose stored path has
